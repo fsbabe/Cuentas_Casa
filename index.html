@@ -418,6 +418,35 @@
   footer.note{ display:flex; flex-wrap:wrap; justify-content:center; gap:6px 18px; align-items:center; }
   .foot-user{ font-size:.76rem; color:var(--ink-faint); }
   .foot-user .link-btn{ font-size:.76rem; color:var(--ink-soft); }
+  /* Duplicados */
+  .dup-summary{ margin:0; font-size:.86rem; color:var(--ink-soft); line-height:1.5; }
+  .dup-toggle{ font-size:.82rem; font-weight:600; }
+  .dup-filters{ display:flex; flex-wrap:wrap; gap:6px; margin:14px 0 6px; }
+  .dup-filters button{ font:inherit; font-size:.8rem; font-weight:600; padding:5px 12px; border-radius:999px; border:1px solid var(--line-strong); background:var(--surface); color:var(--ink-soft); cursor:pointer; }
+  .dup-filters button.on{ background:var(--ink); border-color:var(--ink); color:var(--surface); }
+  .dup-filters button:focus-visible{ outline:2px solid var(--accent); outline-offset:2px; }
+  .dup-help{ font-size:.78rem; color:var(--ink-faint); margin:4px 0 10px; line-height:1.5; }
+  .dup-group{ border:1px solid var(--line); border-radius:10px; margin-top:10px; overflow:hidden; }
+  .dup-head{ display:flex; flex-wrap:wrap; gap:6px 12px; align-items:center; padding:8px 12px; background:var(--surface-2); font-size:.84rem; }
+  .dup-head .amt{ font-weight:600; }
+  .dup-head .keep{ margin-left:auto; font-size:.78rem; color:var(--ink-soft); }
+  .dup-badge{ font-size:.68rem; font-weight:600; padding:2px 8px; border-radius:999px; background:var(--warn-soft); color:var(--warn); border:1px solid var(--warn); }
+  .dup-row{ display:grid; grid-template-columns:120px minmax(0,1fr) minmax(0,220px) auto; gap:10px; align-items:center; padding:8px 12px; border-top:1px solid var(--line); font-size:.82rem; }
+  .dup-acc{ color:var(--ink-faint); font-size:.76rem; }
+  .dup-note{ overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--ink); }
+  .dup-cat{ overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--ink-soft); font-size:.78rem; }
+  .dup-del{ font:inherit; font-size:.76rem; font-weight:600; padding:4px 10px; border-radius:7px; border:1px solid var(--line-strong); background:var(--surface); color:var(--ink-soft); cursor:pointer; white-space:nowrap; }
+  .dup-del:hover{ border-color:var(--bad); color:var(--bad); }
+  .dup-del.armed{ background:var(--bad); border-color:var(--bad); color:var(--surface); }
+  .dup-del:focus-visible{ outline:2px solid var(--accent); outline-offset:2px; }
+  .dup-more{ text-align:center; padding:10px 0 0; font-size:.8rem; color:var(--ink-faint); }
+  .dup-reset{ margin-top:10px; font-size:.78rem; }
+  @media (max-width:640px){
+    .dup-row{ grid-template-columns:minmax(0,1fr) auto; }
+    .dup-acc{ grid-column:1 / -1; }
+    .dup-cat{ grid-column:1; }
+    .dup-del{ grid-column:2; grid-row:2 / 4; }
+  }
 </style>
 </head>
 <body>
@@ -671,6 +700,18 @@
   </div>
 
   <div class="tab-panel" id="panelMovimientos" hidden>
+    <section class="card" id="dupCard">
+      <div class="card-head">
+        <h2>Posibles duplicados</h2>
+        <button type="button" class="link-btn dup-toggle" data-dup-toggle hidden>Revisar</button>
+      </div>
+      <div class="card-body">
+        <p class="dup-summary" id="dupSummary"></p>
+        <div id="dupBody" hidden></div>
+        <div class="mv-status" id="dupStatus" role="status" aria-live="polite"></div>
+      </div>
+    </section>
+
     <section class="card" id="movementsCard">
       <div class="card-head">
         <h2>Movimientos</h2>
@@ -931,7 +972,7 @@
     anMonths: 12,
     anOpen: {},
     explorerFilter: emptyFilter(),
-    cfgOpen: {}, cfgDel: null, tierOpen: {}, tierDesc: { A:'', B:'', C:'' }
+    cfgOpen: {}, cfgDel: null, tierOpen: {}, dupOpen: false, dupFilter: 'same', dupLimit: 30, dupArmed: null, tierDesc: { A:'', B:'', C:'' }
   };
 
   var db = null;
@@ -1085,6 +1126,7 @@
     if(state.tab === 'analisis') renderAnalisis();
     if(state.tab === 'config') renderConfig();
     renderBackup();
+    if(state.tab === 'movimientos') renderDuplicates();
   }
 
   function renderScope(){
@@ -1336,6 +1378,7 @@
     document.getElementById('panelRecurrentes').hidden = tab !== 'recurrentes';
     document.getElementById('panelConfig').hidden = tab !== 'config';
     if(tab === 'config') renderConfig();
+    if(tab === 'movimientos') renderDuplicates();
     if(tab === 'recurrentes') renderRecurrentes();
     if(tab === 'analisis') renderAnalisis();
   }
@@ -2778,6 +2821,104 @@
       });
   });
 
+  // ---------------- duplicados: misma fecha y mismo importe ----------------
+  // Nunca se borra nada solo: cada grupo se resuelve a mano (eliminar uno o
+  // marcarlo como «no son duplicados»). La marca se guarda por contenido
+  // (fecha, importe, cuenta y concepto), así que sobrevive a restaurar copias.
+
+  function dupGroupKey(rows){
+    return rows[0].date + '|' + rows[0].amount.toFixed(2) + '|' +
+      rows.map(function(r){ return r.account + '~' + r.note; }).sort().join('§');
+  }
+  function dupIgnored(){
+    var d = (docsDb.raw('settings') || {}).dupIgnored;
+    var m = {}; ((d && d.keys) || []).forEach(function(k){ m[k] = true; });
+    return m;
+  }
+  // Mismo concepto: igual una vez quitados los añadidos del banco («Pago con
+  // tarjeta», números de recibo…), o uno es el principio del otro (concepto cortado).
+  function sameConcept(x, y){
+    var a = normShort(x), b = normShort(y);
+    if(a === b) return true;
+    var short = a.length < b.length ? a : b, long = a.length < b.length ? b : a;
+    return short.length >= 12 && long.indexOf(short) === 0;
+  }
+  function findDuplicates(){
+    var ign = dupIgnored(), byKey = {};
+    scopeMovements().forEach(function(m){
+      var k = m.date + '|' + m.amount.toFixed(2);
+      (byKey[k] = byKey[k] || []).push(m);
+    });
+    var groups = [], nIgnored = 0;
+    Object.keys(byKey).forEach(function(k){
+      var rows = byKey[k];
+      if(rows.length < 2) return;
+      var key = dupGroupKey(rows);
+      if(ign[key]){ nIgnored++; return; }
+      var same = rows.some(function(a, i){
+        return rows.some(function(b, j){ return j > i && a.account === b.account && sameConcept(a.note, b.note); });
+      });
+      groups.push({ key: key, date: rows[0].date, amount: rows[0].amount, rows: rows, same: same });
+    });
+    groups.sort(function(a, b){ return (b.same - a.same) || b.date.localeCompare(a.date); });
+    return { groups: groups, ignored: nIgnored };
+  }
+  function setDupStatus(text, isError){
+    var el = document.getElementById('dupStatus');
+    el.textContent = text || ''; el.classList.toggle('err', !!isError);
+    clearTimeout(setDupStatus.t);
+    if(text && !isError) setDupStatus.t = setTimeout(function(){ el.textContent = ''; }, 6000);
+  }
+  function renderDuplicates(){
+    var card = document.getElementById('dupCard');
+    if(!card) return;
+    var res = findDuplicates(), all = res.groups;
+    var nSame = all.filter(function(g){ return g.same; }).length;
+    var toggle = card.querySelector('[data-dup-toggle]');
+    toggle.hidden = !all.length;
+    toggle.textContent = state.dupOpen ? 'Ocultar' : 'Revisar';
+    document.getElementById('dupSummary').innerHTML = all.length
+      ? '<strong>' + all.length + '</strong> ' + (all.length === 1 ? 'grupo' : 'grupos') + ' de movimientos con la misma fecha y el mismo importe en ' + SCOPES[state.scope].label +
+        ' · ' + nSame + ' con el mismo concepto en la misma cuenta.'
+      : 'No hay movimientos con la misma fecha y el mismo importe en ' + SCOPES[state.scope].label + '.';
+    var body = document.getElementById('dupBody');
+    var resetHtml = res.ignored ? '<div class="dup-reset"><button type="button" class="link-btn" data-dup-reset>Volver a mostrar ' + res.ignored +
+      (res.ignored === 1 ? ' grupo marcado' : ' grupos marcados') + ' como «no son duplicados»</button></div>' : '';
+    if(!all.length){ body.hidden = !res.ignored; body.innerHTML = resetHtml; return; }
+    if(!state.dupOpen){ body.hidden = true; body.innerHTML = ''; return; }
+    body.hidden = false;
+    var f = state.dupFilter;
+    var list = all.filter(function(g){ return f === 'all' || (f === 'same') === g.same; });
+    var shown = list.slice(0, state.dupLimit);
+    var chip = function(v, label, n){ return '<button type="button" data-dup-filter="' + v + '" class="' + (f === v ? 'on' : '') + '" aria-pressed="' + (f === v) + '">' + label + ' · ' + n + '</button>'; };
+    var html = '<div class="dup-filters">' + chip('same', 'Mismo concepto', nSame) + chip('other', 'Distinto concepto', all.length - nSame) + chip('all', 'Todos', all.length) + '</div>' +
+      '<p class="dup-help">«Mismo concepto» suele ser el mismo movimiento importado dos veces, pero también puede ser una compra repetida (dos cafés el mismo día). Elimina uno solo si estás seguro: el borrado queda en el historial de Supabase.</p>';
+    if(!shown.length) html += '<div class="empty">No hay grupos en esta vista.</div>';
+    shown.forEach(function(g){
+      html += '<div class="dup-group">' +
+        '<div class="dup-head"><span class="num">' + esc(dShort(g.date)) + '</span><span class="amt num">' + eurCents.format(g.amount) + '</span>' +
+          '<span>' + g.rows.length + ' movimientos</span>' + (g.same ? '<span class="dup-badge">mismo concepto</span>' : '') +
+          '<button type="button" class="link-btn keep" data-dup-keep="' + esc(g.key) + '">No son duplicados</button></div>';
+      g.rows.forEach(function(m){
+        var a = accountById(m.account);
+        var c = catById(m.catId);
+        var armed = state.dupArmed === m._key;
+        html += '<div class="dup-row">' +
+          '<span class="dup-acc">' + esc(a ? a.name : m.account) + '</span>' +
+          '<span class="dup-note" title="' + esc(m.note) + '">' + esc(m.note || '—') + '</span>' +
+          '<span class="dup-cat">' + esc(c ? c.name : (m.catName || 'Sin categoría')) + (m.sub ? ' › ' + esc(m.sub) : '') + '</span>' +
+          '<button type="button" class="dup-del' + (armed ? ' armed' : '') + '" data-dup-del="' + esc(m._key) + '">' + (armed ? 'Confirmar: eliminar' : 'Eliminar este') + '</button>' +
+        '</div>';
+      });
+      html += '</div>';
+    });
+    if(list.length > shown.length) html += '<div class="dup-more"><button type="button" class="link-btn" data-dup-more>Mostrar ' + Math.min(30, list.length - shown.length) + ' más</button> · se ven ' + shown.length + ' de ' + list.length + '</div>';
+    body.innerHTML = html + resetHtml;
+  }
+  function saveDupIgnored(keys){
+    return col.settings.doc('dupIgnored').set({ keys: keys });
+  }
+
   // ---------------- arranque, sesión y errores ----------------
 
   function toast(text, isError){
@@ -3080,6 +3221,36 @@
       var cs = catById(natSub.getAttribute('data-nat-sub'));
       var sub = natSub.getAttribute('data-sub');
       if(cs) setSubNature(cs.id, sub, natureOf(cs, sub) === 'fijo' ? 'variable' : 'fijo');
+      return;
+    }
+    if(ev.target.closest('[data-dup-toggle]')){ state.dupOpen = !state.dupOpen; state.dupLimit = 30; renderDuplicates(); return; }
+    var dupF = ev.target.closest('[data-dup-filter]');
+    if(dupF){ state.dupFilter = dupF.getAttribute('data-dup-filter'); state.dupLimit = 30; renderDuplicates(); return; }
+    if(ev.target.closest('[data-dup-more]')){ state.dupLimit += 30; renderDuplicates(); return; }
+    var dupK = ev.target.closest('[data-dup-keep]');
+    if(dupK){
+      var keys = Object.keys(dupIgnored()).concat([dupK.getAttribute('data-dup-keep')]);
+      saveDupIgnored(keys).then(function(){ setDupStatus('Marcado como «no son duplicados». No volverá a salir.'); }).catch(reportError);
+      return;
+    }
+    if(ev.target.closest('[data-dup-reset]')){
+      saveDupIgnored([]).then(function(){ setDupStatus('Se vuelven a mostrar todos los grupos.'); }).catch(reportError);
+      return;
+    }
+    var dupD = ev.target.closest('[data-dup-del]');
+    if(dupD){
+      var mid = dupD.getAttribute('data-dup-del');
+      clearTimeout(renderDuplicates.armT);
+      if(state.dupArmed !== mid){
+        state.dupArmed = mid; renderDuplicates();
+        renderDuplicates.armT = setTimeout(function(){ state.dupArmed = null; renderDuplicates(); }, 5000);
+        return;
+      }
+      state.dupArmed = null;
+      var mm = movementByKey(mid);
+      mvRemove(mid).then(function(){
+        setDupStatus('Eliminado: ' + (mm ? (mm.note || '') + ' · ' + eurCents.format(mm.amount) : 'movimiento') + '. Queda en el historial de Supabase por si hiciera falta.');
+      }).catch(reportError);
       return;
     }
     var delCat = ev.target.closest('[data-del-cat]');
